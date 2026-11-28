@@ -206,6 +206,16 @@ impl DynamicBits {
         self.find_in(0, second_end, n)
     }
 
+    /// Whether slot `index` is marked taken. `None` when `index` is past the mask.
+    #[cfg(feature = "diagnostics")]
+    fn occupied(&self, index: usize) -> Option<bool> {
+        if index >= self.len {
+            return None;
+        }
+        let word = *self.words.get(index >> 6)?;
+        Some(word & (1u64 << (index & 63)) != 0)
+    }
+
     fn set_range(&mut self, first: usize, n: usize) {
         let mut i = first;
         let end = first + n;
@@ -1676,7 +1686,12 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host
+                .next
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .occupied((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -3107,6 +3122,7 @@ impl HostHeap {
     /// Single-probe fast path on `ListViews::made` hits; also returns `Some(View)`
     /// when the caller still needs `readable()` for this slot, avoiding a second
     /// TLS borrow and HashMap lookup (`listed_view`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_listed_into(
         &self,
         recording: u64,
@@ -3165,11 +3181,9 @@ impl HostHeap {
                     };
                     let direct_kind = if shadow.in_place() {
                         1u8
-                    } else if smode == 1 && shadow.carded() {
-                        2u8
-                    } else if smode == 2
-                        && shadow.carded()
-                        && !shadow.is_gpu_written_in(address, u64::from(size))
+                    } else if shadow.carded()
+                        && (smode == 1
+                            || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
                     {
                         2u8
                     } else {
@@ -3850,6 +3864,19 @@ impl HostHeap {
                 .get(index as usize)
                 .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && super::is_record_live(i, generation)
+    }
+
+    /// Lock-free check that host slot `index` already holds the view described
+    /// by title record `words` (single atomic load).
+    #[inline]
+    pub(crate) fn is_quick_made(&self, index: u32, words: [u32; 3]) -> bool {
+        if index >= self.count || words[0] != VIEW_TAG || !quick_mirror() {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -5151,7 +5178,7 @@ fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

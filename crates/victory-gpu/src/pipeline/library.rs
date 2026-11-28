@@ -795,6 +795,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
+            new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -814,7 +816,15 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    // Fallible: an infallible buffer of the library's whole size aborted
+    // the process when the file could not be mapped (upstream `321a4bc1`,
+    // about 1.7 GB of pipeline machine code). The pipelines stay counted
+    // as added, and a later save tries again.
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    bytes.resize(size, 0);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
@@ -855,6 +865,9 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: OnceLock<RwLock<std::collections::HashMap<String, u64>>> = OnceLock::new();
+/// Title pipelines that took [`SLOW_MS`] or longer to make in this run (with
+/// the driver's cache answering, a handful: `sampler_order`).
+pub(crate) static SLOW_NOW: AtomicU64 = AtomicU64::new(0);
 
 fn slow_lock() -> &'static RwLock<std::collections::HashMap<String, u64>> {
     SLOW.get_or_init(|| {
@@ -880,6 +893,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         return;
     }
+    SLOW_NOW.fetch_add(1, Ordering::Relaxed);
     let lock = slow_lock();
     if lock.read().unwrap_or_else(|e| e.into_inner()).get(key).is_some_and(|&known| ms <= known) {
         return;

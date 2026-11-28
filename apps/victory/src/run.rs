@@ -40,6 +40,102 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+mod skip_intro {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use victory_loader::{ImportResolver, Provenance, Resolution};
+    use victory_pe::ImportSymbol;
+
+    const BINK_DLL: &str = "Bink2Scarlett.dll";
+    // Standard Bink 2 header layout (verified against Bink2Scarlett.dll):
+    // +0x00 Width (u32), +0x04 Height (u32), +0x08 Frames (u32), +0x0C FrameNum (u32).
+    const OFF_FRAMES: usize = 0x08;
+    const OFF_FRAME_NUM: usize = 0x0C;
+
+    static REAL_WAIT: AtomicUsize = AtomicUsize::new(0);
+    static REAL_NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn enabled() -> bool {
+        std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1")
+    }
+
+    unsafe extern "system" fn bink_wait_hook(bink: *mut u8) -> i32 {
+        if !victory_hle::world_entered() {
+            return 0;
+        }
+        let f = REAL_WAIT.load(Ordering::Acquire);
+        if f == 0 {
+            return 0;
+        }
+        // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkWait`.
+        let real: unsafe extern "system" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(f) };
+        unsafe { real(bink) }
+    }
+
+    unsafe extern "system" fn bink_next_frame_hook(bink: *mut u8) {
+        let f = REAL_NEXT_FRAME.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkNextFrame`.
+            let real: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(f) };
+            unsafe { real(bink) };
+        }
+        if victory_hle::world_entered() || bink.is_null() {
+            return;
+        }
+        // SAFETY: live Bink handle whose `Frames` (+0x08) and `FrameNum` (+0x0C) are u32 fields.
+        unsafe {
+            let frames = bink.add(OFF_FRAMES).cast::<u32>().read();
+            let frame_num_ptr = bink.add(OFF_FRAME_NUM).cast::<u32>();
+            let frame_num = frame_num_ptr.read();
+            if (2..=100_000).contains(&frames) && frame_num < frames {
+                frame_num_ptr.write(frames);
+                tracing::info!(
+                    frames,
+                    from = frame_num,
+                    "skip-intro: fast-forwarded startup Bink video (VICTORY_SKIP_INTRO=1)"
+                );
+            }
+        }
+    }
+
+    pub(super) struct SkipIntroResolver<'a> {
+        pub(super) inner: &'a dyn ImportResolver,
+        pub(super) active: bool,
+    }
+
+    impl ImportResolver for SkipIntroResolver<'_> {
+        fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+            let resolved = self.inner.resolve(dll, symbol);
+            if !self.active || !dll.eq_ignore_ascii_case(BINK_DLL) {
+                return resolved;
+            }
+            let Resolution::Found { address, .. } = resolved else {
+                return resolved;
+            };
+            let ImportSymbol::Name { name, .. } = symbol else {
+                return resolved;
+            };
+            match name.as_str() {
+                "BinkWait" => {
+                    REAL_WAIT.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_wait_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                "BinkNextFrame" => {
+                    REAL_NEXT_FRAME.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_next_frame_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                _ => resolved,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -56,6 +152,11 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        // Before the host's own memory (the image read below, the GPU
+        // device, the caches) takes the space the title's 32-bit memory needs.
+        victory_hle::modules::xmem::low_guards::install();
+    }
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
@@ -176,6 +277,14 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let skip_intro = skip_intro::enabled();
+    if skip_intro {
+        tracing::info!("skip-intro: enabled for startup Bink videos (VICTORY_SKIP_INTRO=1)");
+    }
+    let exe_resolver = skip_intro::SkipIntroResolver {
+        inner: &with_dlls,
+        active: skip_intro,
+    };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -192,7 +301,7 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&exe_resolver, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

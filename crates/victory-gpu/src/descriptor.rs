@@ -1471,10 +1471,11 @@ impl TlsViewsCache {
 /// `LIST_VIEWS` HashMap probes and `view_at()` dispatch when `PORT_CBV=0`.
 #[inline]
 pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
-    if words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == CONSTANT {
-        if let View::Constant(address, size) = constant_of(words[1], words[2]) {
-            return Some((address, size));
-        }
+    if words[0] == VIEW_TAG
+        && (words[2] >> KIND_SHIFT) == CONSTANT
+        && let View::Constant(address, size) = constant_of(words[1], words[2])
+    {
+        return Some((address, size));
     }
     None
 }
@@ -1880,6 +1881,21 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Lock-free liveness check for a descriptor record `(i, generation)`.
+/// Inline views (`CONSTANT` / `PLACED`) never die on `forget`; table entries
+/// remain live iff `ENTRY_GENS[i] == generation`.
+#[inline]
+pub(crate) fn is_view_live(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let live_gen = entry_gen_load(i);
+            live_gen != 0 && live_gen == generation
+        }
+        CONSTANT | PLACED => true,
+        _ => false,
+    }
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -2028,6 +2044,51 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Zeroes unused D3D12_RESOURCE_DESC alignment padding (`resource[1]`, `resource[13]`),
+/// D3D12XBOX SRV/UAV trailing format/memory & LOD-hint words (`desc[12..16]`),
+/// D3D12_SHADER_RESOURCE_VIEW_DESC 4-byte union alignment padding (`desc[3]`), and
+/// uninitialized union tail words per `ViewDimension` (verified against Scarlett
+/// `d3d12_xs.h`). None of these words are read on host, and stack garbage in them
+/// otherwise explodes `Views::shapes` past 1,048,576 and leaks millions of entries
+/// into `Views::list`.
+#[inline]
+fn canonical_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        // D3D12_SHADER_RESOURCE_VIEW_DESC: Format(0), ViewDimension(1), Mapping(2),
+        // 4-byte padding(3), union starting at desc[4..10].
+        desc[3] = 0;
+        let tail = match desc[1] {
+            1 | 3 | 10 => 9,     // Buffer, Tex1DArray, TexCubeArray
+            2 | 8 | 9 => 7,      // Tex1D, Tex3D, TexCube
+            4 => 8,              // Tex2D
+            5 => 10,             // Tex2DArray (all 6 dwords used)
+            6 => 4,              // Tex2DMS (UnusedField only)
+            7 | 11 => 6,         // Tex2DMSArray, RaytracingAS
+            _ => 10,
+        };
+        desc[tail..10].fill(0);
+    } else {
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC: Format(0), ViewDimension(1),
+        // union starting at desc[2..10].
+        let tail = match desc[1] {
+            1 => 9,      // Buffer
+            2 => 3,      // Tex1D
+            3 | 8 => 5,  // Tex1DArray, Tex3D
+            4 => 4,      // Tex2D
+            5 => 6,      // Tex2DArray
+            _ => 10,
+        };
+        desc[tail..10].fill(0);
+    }
+    desc[12] = 0;
+    desc[13] = 0;
+    desc[14] = 0;
+    desc[15] = 0;
+    (resource, desc)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -2038,6 +2099,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -2049,6 +2111,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2479,32 +2542,37 @@ mod tests {
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        let (canon_res, mut canon_srv) = canonical_placed(false, resource, desc);
+        let (_, mut canon_uav) = canonical_placed(true, resource, desc);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == canon_res,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            (canon_srv[10], canon_srv[11]) = (placed as u32, (placed >> 32) as u32);
+            (canon_uav[10], canon_uav[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, canon_res, canon_srv)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, canon_res, canon_uav)));
         assert_eq!(shapes(), 2);
         // Placed memory past 16 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x1000);
+        (canon_srv[10], canon_srv[11]) = (0, 0x1000);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, canon_res, canon_srv)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -2550,22 +2618,29 @@ mod tests {
             nodes: 1,
         };
         let mut h = std::ptr::null();
-        assert_eq!(
-            create(
-                desc,
-                Placement {
-                    address,
-                    size: 64 * 32
-                },
-                &mut h
-            ),
-            S_OK
-        );
+        let placement = Placement { address, size: 64 * 32 };
+        assert_eq!(create(desc, placement, &mut h), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x50)(h), address);
+        // Remove the placed heap from the registry before its memory can
+        // be reused by another heap.
+        release(h);
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+        release(h);
+
+        #[cfg(windows)]
+        {
+            // Reuse the address without relying on the allocator to give it
+            // to another test. The descriptor write must reach the new heap.
+            assert_eq!(create(desc, placement, &mut h), S_OK);
+            create_srv(std::ptr::null(), std::ptr::null(), std::ptr::null(), address);
+            let reused = heap(h);
+            let queued = reused.pending.lock().unwrap().as_slice() == [0];
+            release(h);
+            assert!(queued, "the descriptor write reached the heap at the reused address");
+        }
     }
 
     #[test]
@@ -2614,5 +2689,45 @@ mod tests {
         assert_eq!(g >> KIND_SHIFT, PLACED, "placed view above 1 TiB must stay inline");
         assert_eq!(views_len(), before, "inline placed view must not spill into Views::list");
         assert_eq!(view_at(i, g), Some(view));
+    }
+
+    #[test]
+    fn placed_views_with_varying_lod_hints_share_one_shape() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let mut resource = [3u32, 0, 0, 0, 1024, 0, 1024, 0x9_0001, 98, 1, 0, 0x105, 0x7777_0001, 0];
+        let mut desc = [0u32; 16];
+        desc[0] = 98;
+        desc[1] = 4;
+        desc[2] = 0x1688;
+        desc[3] = 0;
+        desc[4] = 0;
+        desc[5] = 9;
+        let (canon_res, _) = canonical_placed(false, resource, desc);
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
+        let before_entries = views_len();
+        for n in 0..1_000u32 {
+            // Varying padding (resource[1], resource[13], SRV desc[3], Tex2D union tail desc[8..10])
+            // + ImageFormat + MemoryType + float TextureWarnLevelOfDetail + TexturePerfModulation
+            resource[1] = n.wrapping_mul(0x9e37_79b9);
+            resource[13] = n ^ 0xa5a5_5a5a;
+            let addr = 0xd_5000_0000u64 + u64::from(n) * 0x1_0000;
+            desc[3] = n.wrapping_mul(0x1337_cafe);
+            desc[8] = n ^ 0xdead_0000;
+            desc[9] = n.rotate_left(13);
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            desc[12] = n & 0xff;
+            desc[13] = (n >> 8) & 0xff;
+            desc[14] = (n as f32 * 0.013).to_bits();
+            desc[15] = n;
+            create_placed_srv(null, &resource, &desc, at);
+        }
+        assert_eq!(shapes(), 1, "varying LOD hints, SRV padding, and union tail must collapse to 1 shape");
+        assert_eq!(views_len(), before_entries, "no entries leaked to Views::list");
     }
 }

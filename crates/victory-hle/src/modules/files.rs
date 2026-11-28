@@ -283,10 +283,9 @@ pub extern "system" fn CreateFileW(
 }
 
 /// Whether a title's read-only opens lose `FILE_FLAG_NO_BUFFERING` on the way
-/// to the host (`VICTORY_FILE_CACHE=0`: they keep it, as before). After
-/// Marvisak/VIctory#2667 (imjustprism's #2427): on the host the flag keeps
-/// every read out of the system file cache, so a title that opens its packs
-/// with it reads the same bytes from the drive on every launch.
+/// to the host (`VICTORY_FILE_CACHE=0`: they keep it, as before). On the host
+/// the flag keeps every read out of the system file cache, so a title that
+/// opens its packs with it reads the same bytes from the drive on every launch.
 fn file_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

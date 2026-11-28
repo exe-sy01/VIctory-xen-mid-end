@@ -4706,8 +4706,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 256 << 10;
+        const PART: usize = 64 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -4828,6 +4828,11 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
+        let mut stats_total = 0u64;
+        let mut stats_same = 0u64;
+        let mut stats_changed = 0u64;
+        let mut stats_runs = 0u64;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4842,24 +4847,48 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                stats_total += n as u64;
+                if whole {
+                    held.copy_from_slice(title);
+                    self.changed(at - start, at - start + n);
+                    batched_card_runs.push((at - start, at - start + n));
+                    stats_changed += n as u64;
+                    stats_runs += 1;
+                } else {
+                    // Single fused AVX2 compare-and-copy pass (falls back to
+                    // `dword_runs` + copy for unaligned slices); unchanged
+                    // pages allocate nothing and skip `changed` + `card.dirty`.
+                    let runs = word_runs_put(at, title, held);
+                    if runs.is_empty() {
+                        stats_same += n as u64;
+                    } else {
+                        for &(a, len) in &runs {
+                            self.changed(at - start + a, at - start + a + len);
+                            batched_card_runs.push((at - start + a, at - start + a + len));
+                            stats_changed += len as u64;
+                        }
+                        stats_runs += runs.len() as u64;
+                    }
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
+        if !batched_card_runs.is_empty() {
+            self.card_changed_runs(batched_card_runs.into_iter());
+        }
+        SEND[0].fetch_add(stats_total, Ordering::Relaxed);
+        if stats_same > 0 {
+            SEND[1].fetch_add(stats_same, Ordering::Relaxed);
+        }
+        if stats_changed > 0 {
+            SEND[2].fetch_add(stats_changed, Ordering::Relaxed);
+        }
+        if stats_runs > 0 {
+            SEND[3].fetch_add(stats_runs, Ordering::Relaxed);
+        }
         to - from
     }
 
@@ -6162,7 +6191,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // With tails or a finer grid the window to take is chosen among those
     // there; that choice is made under the shared lock too (it was made
     // only under the write lock, which every list thread then queued for:
-    // 16.5% of their time in profile belobug-9), and the write lock is
+    // 16.5% of their time in CPU profiling), and the write lock is
     // taken only to make a window.
     {
         let map = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_LOOSE_R, &LOOSE);
@@ -6198,7 +6227,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow.clone());
     }
     // The window is made without the lock (driver calls: every reader
-    // queued behind them, 15.6% of the list threads in profile belobug-10)
+    // queued behind them, 15.6% of the list threads in CPU profiling)
     // and put in after, unless another thread put the same one in meanwhile.
     drop(map);
     let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
@@ -6333,7 +6362,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     // Found (nearly always): under the shared lock, so that list threads
-    // asking at once do not queue (6.7% of their time in profile belobug-10).
+    // asking at once do not queue (6.7% of their time in CPU profiling).
     {
         let map = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_EXACT_R, &EXACT);
         if let Some((shadow, used)) = map.get(&(address, len)) {
@@ -6350,7 +6379,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // The sweep looks at every copy kept (two COM calls each) under the
     // lock every list thread takes here: done on every miss, with ~2,700
-    // kept, it was a fifth of the list threads' time (profile belobug-6).
+    // kept, it was a fifth of the list threads' time in CPU profiling.
     // Now only once the map has doubled since the last sweep.
     if map.len() >= EXACT_SWEEP_AT.load(Ordering::Relaxed).max(MANY) {
         // Held by the map alone (no list), its buffer by the copy alone (no
