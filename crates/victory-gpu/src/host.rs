@@ -3169,6 +3169,14 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // What still holds a clone of an upload buffer goes first: fields drop
+        // only after this returns, and `give_uploads` pools a buffer only when
+        // nothing else refers to it. Every `Step::Fill` holds one.
+        self.closed_front = None;
+        self.copies.clear();
+        self.kept.clear();
+        self.backs.clear();
+        self.texture_backs.clear();
         let uploads = std::mem::take(&mut self.uploads);
         let mut reusable = Vec::new();
         for u in uploads {
