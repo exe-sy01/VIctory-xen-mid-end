@@ -196,6 +196,14 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// A fence-retired CPU-mapped `WRITE_BACK` shared buffer from `Shadow`
+    /// (`<= 8 MiB`), zeroed and returned to `SHARED_SHADOW_POOL` on `victory-bury`
+    /// once `bury_lag` GPU submissions have completed.
+    SharedShadow {
+        buffer: ID3D12Resource,
+        data: usize,
+        size: u64,
+    },
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -835,8 +843,17 @@ fn sweep() {
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
-        trim_spare_chunks();
-        trim_upload_pool(0);
+        let critical = crate::residency::critical_commit() || emergency_pressure();
+        if critical {
+            trim_spare_chunks();
+            trim_upload_pool(0);
+            trim_shared_shadow_pool(0);
+        } else {
+            // Keep a modest 32–48 MiB warm buffer floor on 16 GB RAM systems so
+            // 1 Hz sweeps do not thrash `CreateCommittedResource` + `Map` 50+/s!
+            trim_upload_pool(32 << 20);
+            trim_shared_shadow_pool(48 << 20);
+        }
         trim_preludes();
         send::trim();
         card_steps::trim();
@@ -845,6 +862,7 @@ fn sweep() {
         crate::list::thin::trim_backs(64);
     } else {
         trim_upload_pool(upload_pool_budget());
+        trim_shared_shadow_pool(SHARED_SHADOW_POOL_BUDGET);
     }
     if let Some([_, _, s_budget, s_used]) = mem
         && s_budget > 0
@@ -992,7 +1010,100 @@ fn bury_now(finished: u64) {
     bury_raw(finished);
 }
 
+struct SharedShadowEntry {
+    buffer: ID3D12Resource,
+    data: usize,
+    size: u64,
+}
+// SAFETY: `ID3D12Resource` and persistent `Map` pointer live until `buffer` drops.
+unsafe impl Send for SharedShadowEntry {}
+
+#[derive(Default)]
+struct SharedShadowPool {
+    kept: Vec<SharedShadowEntry>,
+    bytes: u64,
+}
+
+static SHARED_SHADOW_POOL: Mutex<SharedShadowPool> = Mutex::new(SharedShadowPool {
+    kept: Vec::new(),
+    bytes: 0,
+});
+
+const SHARED_SHADOW_POOL_MAX_ONE: u64 = 8 << 20;
+const SHARED_SHADOW_POOL_BUDGET: u64 = 96 << 20;
+
+fn shared_shadow_alloc_size(size: u64) -> u64 {
+    let s = size.max(4096);
+    if s <= (64 << 10) {
+        s.next_power_of_two()
+    } else {
+        s.next_multiple_of(64 << 10)
+    }
+}
+
+pub(crate) fn take_shared_shadow_buffer(
+    host: &Host,
+    size: u64,
+    exact_size: bool,
+) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    let alloc = if exact_size { size.max(256) } else { shared_shadow_alloc_size(size) };
+    if alloc <= SHARED_SHADOW_POOL_MAX_ONE {
+        let max_fit = if exact_size { alloc } else { alloc.saturating_mul(2).max(64 << 10) };
+        let mut pool = SHARED_SHADOW_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((idx, _)) = pool
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.size >= alloc && e.size <= max_fit)
+            .min_by_key(|(_, e)| e.size)
+        {
+            let entry = pool.kept.swap_remove(idx);
+            pool.bytes = pool.bytes.saturating_sub(entry.size);
+            return Some((entry.buffer, entry.data as *mut u8, entry.size));
+        }
+    }
+    let (buffer, data) = host.shared_buffer(alloc)?;
+    Some((buffer, data, alloc))
+}
+
+pub(crate) fn retire_shared_shadow_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
+    if size == 0 || size > SHARED_SHADOW_POOL_MAX_ONE || data.is_null() || emergency_pressure() {
+        retire_resource(buffer);
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    retired().push_back((
+        started,
+        Retired::SharedShadow {
+            buffer,
+            data: data as usize,
+            size,
+        },
+    ));
+}
+
+fn trim_shared_shadow_pool(budget: u64) {
+    let gone: Vec<SharedShadowEntry> = {
+        let mut pool = SHARED_SHADOW_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.kept.is_empty() || pool.bytes <= budget {
+            return;
+        }
+        let mut drop_count = 0usize;
+        let mut remaining = pool.bytes;
+        while drop_count < pool.kept.len() && remaining > budget {
+            remaining = remaining.saturating_sub(pool.kept[drop_count].size);
+            drop_count += 1;
+        }
+        pool.bytes = remaining;
+        pool.kept.drain(..drop_count).collect()
+    };
+    drop(gone);
+}
+
 fn bury_raw(finished: u64) {
+    let allow_pool = !emergency_pressure() && !crate::residency::critical_commit();
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,7 +1113,41 @@ fn bury_raw(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        let mut recycle = Vec::new();
+        let mut drop_now = Vec::new();
+        for (_, item) in done {
+            match item {
+                Retired::SharedShadow { buffer, data, size }
+                    if allow_pool
+                        && size <= SHARED_SHADOW_POOL_MAX_ONE
+                        && references(&buffer) == 1 =>
+                {
+                    // SAFETY: `buffer` has completed `bury_lag` GPU submissions, has sole
+                    // reference (`references == 1`), and remains persistently mapped at `data`
+                    // (`size` bytes) in `WRITE_BACK` RAM. Zeroing restores fresh-OS-page
+                    // zero invariants (`watch::absent`) off the critical path.
+                    unsafe { std::ptr::write_bytes(data as *mut u8, 0, size as usize) };
+                    recycle.push(SharedShadowEntry { buffer, data, size });
+                }
+                other => drop_now.push(other),
+            }
+        }
+        if !recycle.is_empty() {
+            let mut overflow = Vec::new();
+            {
+                let mut pool = SHARED_SHADOW_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in recycle {
+                    if pool.bytes + entry.size <= SHARED_SHADOW_POOL_BUDGET {
+                        pool.bytes += entry.size;
+                        pool.kept.push(entry);
+                    } else {
+                        overflow.push(entry);
+                    }
+                }
+            }
+            drop(overflow);
+        }
+        drop(drop_now);
     }
 }
 
@@ -1858,6 +2003,11 @@ pub(crate) struct HostList {
     /// `DEPTH_READ`) first-use texture transitions: reading a new texture does
     /// not invalidate already-ready SRV caches in the same pass.
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped ONLY on command-list reset, title-written deferred
+    /// steps, or non-read-only transitions on `flags & 0x7 == 0` textures.
+    /// Pure read-only world textures (`flags & 0x7 == 0 && !aliased`) stay valid
+    /// in `SHADER_RESOURCE` across all render-target, depth-twin, and UAV steps!
+    ro_tex_epoch: std::sync::atomic::AtomicU64,
     resets: std::sync::atomic::AtomicU32,
     oom_retired: AtomicBool,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
@@ -2530,9 +2680,10 @@ impl Drop for Counted {
 }
 
 /// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// GPU virtual address, and its persistent CPU mapping.
 struct Chunk {
     buffer: ID3D12Resource,
+    gpu: u64,
     data: usize,
 }
 
@@ -2652,11 +2803,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data) = host.upload_buffer(size)?;
+    // SAFETY: a newly created live upload buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
+        gpu,
         data: data as usize,
     })
 }
@@ -3005,8 +3159,10 @@ struct UploadPool {
 static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new(), bytes: 0 });
 
 fn upload_pool_budget() -> u64 {
-    if crate::residency::critical_commit() || crate::residency::pressured() {
+    if crate::residency::critical_commit() {
         0
+    } else if crate::residency::pressured() {
+        48 << 20
     } else if crate::residency::limited_host_ram() {
         64 << 20
     } else {
@@ -5177,6 +5333,7 @@ impl Host {
             coming: Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            ro_tex_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
@@ -7794,6 +7951,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.resets.fetch_add(1, Ordering::Relaxed);
         self.changed_something();
+        self.changed_ro_tex();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -7883,6 +8041,16 @@ impl HostList {
         self.write_epoch.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(crate) fn ro_tex_epoch(&self) -> u64 {
+        self.ro_tex_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn changed_ro_tex(&self) {
+        self.ro_tex_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
     /// Returns true once if a mid-list `pass_plane` clobbered command-list
     /// graphics state since the last restore.
     #[inline]
@@ -7903,6 +8071,7 @@ impl HostList {
         // DEPTH_READ (0x20) | NON_PIXEL_SHADER_RESOURCE (0x40) | PIXEL_SHADER_RESOURCE (0x80)
         const READ_ONLY_STATES: u32 = 0x20 | 0x40 | 0x80;
         let copy = crate::resource::host_copy(resource)?;
+        let is_ro_tex = copy.flags() & 0x7 == 0;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -7915,6 +8084,9 @@ impl HostList {
                     self.changed_read_only();
                 } else {
                     self.changed_something();
+                    if is_ro_tex {
+                        self.changed_ro_tex();
+                    }
                 }
                 None
             }
@@ -7922,6 +8094,9 @@ impl HostList {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if is_ro_tex {
+                        self.changed_ro_tex();
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -8513,6 +8688,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
         self.changed_something();
+        self.changed_ro_tex();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -8622,31 +8798,36 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+        let (_buffer, base, at, data) = self.scratch_at(len)?;
+        Some((base + at, data))
     }
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        let (buffer, base, at, data) = self.scratch_at(len)?;
+        Some((buffer, base + at, data))
     }
 
-    /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
-    /// pointer.
-    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    /// [`HostList::scratch_held`] returning `(buffer, chunk_base_gpu, offset_in_chunk, cpu_ptr)`
+    /// directly from the cached chunk GPU VA (zero `GetGPUVirtualAddress()` COM calls).
+    pub(crate) fn scratch_cbv(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        self.scratch_at(len)
+    }
+
+    /// [`HostList::scratch`]: the buffer, its base GPU VA, the offset in it
+    /// and the CPU pointer.
+    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
+            // SAFETY: a newly created live upload buffer.
+            let base = unsafe { buffer.GetGPUVirtualAddress() };
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
-            return Some((buffer, 0, data));
+            return Some((buffer, base, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -8663,10 +8844,11 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
+        let chunk = &s.chunks[s.current].0;
+        let (data, base, buffer) = (chunk.data, chunk.gpu, chunk.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        Some((buffer, base, at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -8926,6 +9108,7 @@ impl HostList {
         deferred.title_written();
         drop(deferred);
         self.changed_something();
+        self.changed_ro_tex();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -9161,7 +9344,19 @@ impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[..8]);
+            self.write_u64(u64::from_ne_bytes(buf));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(&bytes[..4]);
+            self.write_u32(u32::from_ne_bytes(buf));
+            bytes = &bytes[4..];
+        }
         for &b in bytes {
             self.write_usize(usize::from(b));
         }

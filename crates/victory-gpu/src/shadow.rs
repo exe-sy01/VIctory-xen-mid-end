@@ -110,6 +110,9 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Non-zero if `self.buffer` (when `card.is_none()`) or `card.cpu = CardCpu::Gpu`
+    /// came from `take_shared_shadow_buffer` with this physical byte size.
+    shared_pooled_bytes: u64,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3010,9 +3013,28 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                crate::host::retire_resource(before);
             }
+            if let CardCpu::Gpu(staging) = &card.cpu
+                && self.shared_pooled_bytes != 0
+            {
+                crate::host::retire_shared_shadow_buffer(
+                    staging.clone(),
+                    self.data,
+                    self.shared_pooled_bytes,
+                );
+            }
+            crate::host::retire_resource(self.buffer.clone());
+        } else if self.shared_pooled_bytes != 0 && !self.mapped {
+            crate::host::retire_shared_shadow_buffer(
+                self.buffer.clone(),
+                self.data,
+                self.shared_pooled_bytes,
+            );
+        } else {
+            crate::host::retire_resource(self.buffer.clone());
         }
     }
 }
@@ -3647,6 +3669,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            shared_pooled_bytes: 0,
             place: None,
             self_weak: std::sync::OnceLock::new(),
         }
@@ -5845,7 +5868,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        let uma_ok = !big || crate::inplace::stage3_uma_allows(size);
+        if uma_ok && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5853,7 +5877,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
         // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
         // 64 KiB padding on thousands of small card buffers.
-        let (buffer, data, card) = if card_cpu_heap_ok()
+        let (buffer, data, card, pooled_bytes) = if card_cpu_heap_ok()
             && let Some(on_card) = card_for(size)
         {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -5873,9 +5897,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 size,
             };
-            (on_card, data, Some(card))
+            (on_card, data, Some(card), 0u64)
         } else {
-            let (buffer, data) = host()?.shared_buffer(size)?;
+            let h = host()?;
+            let (buffer, data, alloc_sz) = crate::host::take_shared_shadow_buffer(h, size, true)?;
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
             // A big one, with `cards`: shaders get a buffer in the card's own
             // memory, and the one just made is the CPU's side.
@@ -5895,9 +5920,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                         touched: Default::default(),
                         size,
                     };
-                    (on_card, data, Some(card))
+                    (on_card, data, Some(card), alloc_sz)
                 }
-                None => (buffer, data, None),
+                None => (buffer, data, None, alloc_sz),
             }
         };
         // SAFETY: a live buffer.
@@ -5917,6 +5942,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.shared_pooled_bytes = pooled_bytes;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             register_carded(&shadow);
@@ -6283,7 +6309,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         register_carded(&shadow);
         return finish(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let h = host()?;
+    let (buffer, data, pooled_bytes) = crate::host::take_shared_shadow_buffer(h, len, true)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -6312,6 +6339,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.shared_pooled_bytes = pooled_bytes;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         register_carded(&shadow);
@@ -6392,11 +6420,15 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // The host buffer is made without the lock (a driver call), and the
     // map asked again after: a thread that made the same copy meanwhile wins.
     drop(map);
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let h = host()?;
+    let (buffer, data, pooled_bytes) =
+        crate::host::take_shared_shadow_buffer(h, len.next_multiple_of(256), false)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.shared_pooled_bytes = pooled_bytes;
+    let shadow = Arc::new(shadow);
     let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
     if let Some((theirs, used)) = map.get(&(address, len)) {
         used.store(now, Ordering::Relaxed);

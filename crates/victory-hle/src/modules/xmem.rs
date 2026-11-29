@@ -896,6 +896,26 @@ fn create_physical_section(size: usize) -> Option<(HANDLE, Option<(std::fs::File
                 .create_new(true)
                 .open(&path);
             if let Ok(file) = open {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::IO::DeviceIoControl;
+                    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+                    let mut returned = 0u32;
+                    // SAFETY: marks our newly created backing file sparse on NTFS so
+                    // `set_len(6 GiB)` allocates zero physical clusters until touched.
+                    unsafe {
+                        let _ = DeviceIoControl(
+                            file.as_raw_handle() as HANDLE,
+                            FSCTL_SET_SPARSE,
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut returned,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
                 if file.set_len(size as u64).is_ok() {
                     // SAFETY: `file` remains open in the returned tuple.
                     let handle = unsafe {

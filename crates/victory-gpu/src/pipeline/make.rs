@@ -42,6 +42,10 @@ pub(crate) struct Pending {
     /// First 16 bytes of the BLAKE3 key (avoids hex-decoding in `known::note`).
     key_bytes: [u8; 16],
     used: AtomicBool,
+    /// Set once a gameplay frame already waited on this pipeline and found it
+    /// cold-compiling (not in the driver disk cache), so subsequent frames do
+    /// not stall 200-500 ms repeatedly (~4 FPS) while the worker finishes it.
+    waited_cold: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
     /// A compute pipeline (never graphics): once-only compute passes such as
@@ -89,6 +93,7 @@ impl Pending {
             key: digest.to_hex()[..32].to_owned(),
             key_bytes,
             used: AtomicBool::new(false),
+            waited_cold: AtomicBool::new(false),
         }
     }
 
@@ -520,6 +525,31 @@ fn compute_late_budget() -> Duration {
     })
 }
 
+/// Max single-touch gameplay wait for a newly bound pipeline (`frame >= 180`),
+/// enough to absorb any warm driver-cache load (`0.3-4 ms`) without causing
+/// 200-500 ms (~2-5 FPS) stutters when entering unexplored streets.
+fn first_touch_gameplay_cap(compute_or_screen: bool) -> Duration {
+    static GFX_CAP: OnceLock<Duration> = OnceLock::new();
+    static CS_CAP: OnceLock<Duration> = OnceLock::new();
+    if compute_or_screen {
+        *CS_CAP.get_or_init(|| {
+            let ms = std::env::var("VICTORY_PIPELINE_FIRST_CS_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(20);
+            Duration::from_millis(ms)
+        })
+    } else {
+        *GFX_CAP.get_or_init(|| {
+            let ms = std::env::var("VICTORY_PIPELINE_FIRST_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(12);
+            Duration::from_millis(ms)
+        })
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
@@ -534,6 +564,12 @@ fn wait(p: &Pending, frame: u64) {
             || p.shaders
                 .iter()
                 .any(|s| s.hash == "61e54e90adccaf6a"));
+    // During open-world gameplay (`frame >= 180`), if an earlier frame already
+    // waited for `p` and it missed the driver disk cache (cold multi-second ISA
+    // compile), never stall subsequent frames for 200-500 ms (~4 FPS) each.
+    if !critical_compute && frame >= 180 && p.waited_cold.load(Ordering::Relaxed) {
+        return;
+    }
     let (bucket, budget, shared) = if compute {
         let b = if critical_compute {
             compute_budget()
@@ -558,7 +594,7 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
     let spent_of = &SPENT[bucket];
-    let left = {
+    let mut left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
@@ -571,6 +607,13 @@ fn wait(p: &Pending, frame: u64) {
     };
     if left.is_zero() {
         return;
+    }
+    let reserved = left;
+    if !critical_compute && frame >= 180 {
+        let cap = first_touch_gameplay_cap(compute || screen);
+        if !cap.is_zero() {
+            left = left.min(cap);
+        }
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
@@ -586,7 +629,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     WAITERS.fetch_sub(1, Ordering::AcqRel);
-    let waited = started.elapsed().min(left);
+    if !critical_compute && frame >= 180 && p.made.get().is_none() {
+        p.waited_cold.store(true, Ordering::Relaxed);
+    }
+    let waited = started.elapsed().min(reserved);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -608,7 +654,7 @@ fn wait(p: &Pending, frame: u64) {
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
             if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
+                spent.1 = spent.1.saturating_sub(reserved - waited);
             } else {
                 spent.1 += waited;
             }
@@ -650,7 +696,7 @@ struct Queue {
     /// never stall behind graphics screen passes or early prewarm work.
     compute: VecDeque<Arc<Pending>>,
     /// Requested passes over the screen: before regular graphics, and taken by
-    /// [`SCREEN_WORKERS`] alongside [`Queue::compute`].
+    /// [`screen_worker_count`] alongside [`Queue::compute`].
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
@@ -758,7 +804,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make requested compute and screen passes alone, besides the
 /// general workers (idle at 0% CPU when the compute/screen queues are empty,
 /// and parallelize bursts of new compute shaders immediately on arrival).
-const SCREEN_WORKERS: usize = 4;
+/// Capped to 1 on <=12-thread CPUs by default (`VICTORY_SCREEN_WORKERS` overrides)
+/// so cold city shader compiles never starve RAGE9 streaming or list threads.
+fn screen_worker_count(processors: usize) -> usize {
+    match std::env::var("VICTORY_SCREEN_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        Some(n) => n.min(16),
+        None if processors <= 12 => 1,
+        None => 4,
+    }
+}
 
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -786,14 +843,15 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = worker_count(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            processors,
         );
-        tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() { screen_worker_count(processors) } else { 0 };
+        tracing::info!(workers, screens, "pipeline workers");
         guard_start();
         for i in 0..workers + screens {
             if spawn_worker(i >= workers) {
@@ -815,15 +873,24 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let allow_lowest = std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let mut now_lowest = !screens_only && allow_lowest;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let priority = if now_lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
                 let p = next(screens_only);
+                if screens_only && allow_lowest && !now_lowest && crate::frame::current() >= 180 {
+                    now_lowest = true;
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)

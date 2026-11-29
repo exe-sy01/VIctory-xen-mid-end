@@ -3294,18 +3294,32 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Cache that identity only. Host copies, residency and view mip ranges
     // are still checked at use. Comparing the raw words also preserves the
     // filler diagnostics for each new description.
+    const RECENT_CAP: usize = 2048;
     type Entry = (u64, [u32; 14], usize);
     thread_local! {
-        static RECENT: [std::cell::Cell<Entry>; 64] =
-            const { [const { std::cell::Cell::new((0, [0; 14], 0)) }; 64] };
+        static RECENT: std::cell::RefCell<Option<Box<[Entry]>>> = const { std::cell::RefCell::new(None) };
     }
-    let slot = ((address >> 8) ^ (address >> 16) ^ (address >> 24)) as usize & 63;
-    let (old_address, old_desc, object) = RECENT.with(|cache| cache[slot].get());
-    if address == old_address && *desc == old_desc {
-        return Some(object as This);
+    let slot = ((address >> 8)
+        ^ (address >> 19)
+        ^ (u64::from(desc[4]) << 3)
+        ^ u64::from(desc[8])) as usize
+        & (RECENT_CAP - 1);
+    let cached = RECENT.with(|cell| {
+        let borrow = cell.borrow();
+        borrow.as_ref().and_then(|arr| {
+            let e = &arr[slot];
+            (e.0 == address && e.1 == *desc).then_some(e.2 as This)
+        })
+    });
+    if let Some(object) = cached {
+        return Some(object);
     }
     let object = lookup_placed_texture(address, desc)?;
-    RECENT.with(|cache| cache[slot].set((address, *desc, object as usize)));
+    RECENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let arr = borrow.get_or_insert_with(|| vec![(0u64, [0u32; 14], 0usize); RECENT_CAP].into_boxed_slice());
+        arr[slot] = (address, *desc, object as usize);
+    });
     Some(object)
 }
 

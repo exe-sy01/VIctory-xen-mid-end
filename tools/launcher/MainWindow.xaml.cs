@@ -122,18 +122,15 @@ public partial class MainWindow : Window
         _custom.HudlessFg = ChkCustHudless.IsChecked == true;
         _custom.OverlayEnabled = ChkCustOverlay.IsChecked == true;
         _custom.OverlayCorner = (CmbCustCorner.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "top-right";
-        _custom.FilePhysical = (CmbCustFilePhys.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "auto";
-        _custom.PipelineWorkers = int.TryParse((CmbCustPipeWorkers.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var pw) ? pw : 4;
-        _custom.ThinThreads = int.TryParse((CmbCustThinThreads.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var tt) ? tt : 4;
-        _custom.JoinParts = int.TryParse((CmbCustJoinParts.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var jp) ? jp : 16;
+        _custom.FilePhysical = (CmbCustFilePhys.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "1";
+        _custom.PipelineWorkers = int.TryParse((CmbCustPipeWorkers.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var pw) ? pw : 2;
+        _custom.ThinThreads = int.TryParse((CmbCustThinThreads.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var tt) ? tt : 5;
+        _custom.JoinParts = int.TryParse((CmbCustJoinParts.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var jp) ? jp : 12;
         _custom.SubmitFrames = int.TryParse((CmbCustSubmit.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var sf) ? sf : 2;
         _custom.HelperPriority = ChkCustHelperPrio.IsChecked == true;
         _custom.PortDescriptors = ChkCustPortDesc.IsChecked == true;
         _custom.HeapRecheck = ChkCustHeapRecheck.IsChecked == true;
         _custom.LaneCore = ChkCustLaneCore.IsChecked == true;
-        var waitStr = (CmbCustPipeWait.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
-        _custom.PipelineWaitMs = int.TryParse(waitStr, out var wm) ? wm : null;
-        _custom.ExperimentalCbv = ChkCustCbv.IsChecked == true;
         return _custom;
     }
 
@@ -418,8 +415,6 @@ public partial class MainWindow : Window
             ChkCustPortDesc.IsChecked = loaded.PortDescriptors;
             ChkCustHeapRecheck.IsChecked = loaded.HeapRecheck;
             ChkCustLaneCore.IsChecked = loaded.LaneCore;
-            SelectComboValue(CmbCustPipeWait, loaded.PipelineWaitMs?.ToString() ?? "(default 500 ms)");
-            ChkCustCbv.IsChecked = loaded.ExperimentalCbv;
         }
         catch (Exception ex)
         {
@@ -459,16 +454,14 @@ public partial class MainWindow : Window
         ChkCustOverlay.IsChecked = true;
         CmbCustCorner.SelectedIndex = 0;
         CmbCustFilePhys.SelectedIndex = 0;
-        CmbCustPipeWorkers.SelectedIndex = 1;
-        CmbCustThinThreads.SelectedIndex = 0;
-        CmbCustJoinParts.SelectedIndex = 2;
+        CmbCustPipeWorkers.SelectedIndex = 0;
+        CmbCustThinThreads.SelectedIndex = 1;
+        CmbCustJoinParts.SelectedIndex = 1;
         CmbCustSubmit.SelectedIndex = 1;
         ChkCustHelperPrio.IsChecked = true;
         ChkCustPortDesc.IsChecked = true;
-        ChkCustHeapRecheck.IsChecked = true;
-        ChkCustLaneCore.IsChecked = false;
-        CmbCustPipeWait.SelectedIndex = 0;
-        ChkCustCbv.IsChecked = false;
+        ChkCustHeapRecheck.IsChecked = false;
+        ChkCustLaneCore.IsChecked = true;
     }
 
     private void BtnBackupSaves_Click(object sender, RoutedEventArgs e)
