@@ -1655,6 +1655,100 @@ thread_local! {
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
+/// The thread that last claimed a block (by the block's low bits: a hint for
+/// [`ClaimWait`]'s report only).
+static CLAIM_OWNER: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+
+fn claimed(block: usize) {
+    // SAFETY: no preconditions.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    CLAIM_OWNER[block & 4095].store(me, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Waits for claims of 100 ms and more since the last line: how many, the
+/// longest in milliseconds; and of the last: the owner's thread and priority
+/// (plus 100; 0: not known) and the waiter's priority (plus 100).
+static LONG_CLAIMS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// How a thread waits for a block's claim: spins, then yields, then sleeps.
+/// A yield only lets threads run that are ready on the same processor, so a
+/// crowd of waiters that never sleeps can keep the owner (of a lower
+/// priority) from running.
+///
+/// Used in the title's write faults: takes no lock and allocates nothing.
+struct ClaimWait {
+    block: usize,
+    tries: u32,
+    asleep: Option<std::time::Instant>,
+    owner: [u64; 3],
+}
+
+impl ClaimWait {
+    const SPINS: u32 = 64;
+    const YIELDS: u32 = 1024;
+    const LONG_MS: u64 = 100;
+
+    fn new(block: usize) -> ClaimWait {
+        ClaimWait { block, tries: 0, asleep: None, owner: [0; 3] }
+    }
+
+    fn pause(&mut self) {
+        self.tries += 1;
+        if self.tries < Self::SPINS {
+            std::hint::spin_loop();
+        } else if self.tries < Self::YIELDS {
+            // Another thread's `VirtualProtect` of the block.
+            std::thread::yield_now();
+        } else {
+            let began = *self.asleep.get_or_insert_with(std::time::Instant::now);
+            if self.owner[0] == 0 && began.elapsed().as_millis() as u64 >= Self::LONG_MS {
+                self.note_owner();
+            }
+            // SAFETY: sleeps this thread.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+        }
+    }
+
+    fn note_owner(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        };
+        let owner = CLAIM_OWNER[self.block & 4095].load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the handle is closed here; priorities are only read.
+        unsafe {
+            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, owner);
+            let of_owner = if thread.is_null() {
+                0
+            } else {
+                let priority = GetThreadPriority(thread);
+                CloseHandle(thread);
+                (i64::from(priority) + 100) as u64
+            };
+            self.owner = [u64::from(owner).max(1), of_owner, (i64::from(GetThreadPriority(GetCurrentThread())) + 100) as u64];
+        }
+    }
+
+    /// The claim is had.
+    fn done(self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        claimed(self.block);
+        if self.tries != 0 {
+            port6_count(P6_CLAIM_SPINS, u64::from(self.tries));
+        }
+        if let Some(began) = self.asleep {
+            let ms = began.elapsed().as_millis() as u64;
+            if ms >= Self::LONG_MS {
+                LONG_CLAIMS[0].fetch_add(1, Relaxed);
+                LONG_CLAIMS[1].fetch_max(ms, Relaxed);
+                for (at, value) in self.owner.into_iter().enumerate() {
+                    LONG_CLAIMS[2 + at].store(value, Relaxed);
+                }
+            }
+        }
+    }
+}
+
 /// Claims of blocks ([`BUSY`]), let go when dropped. Uses an inline slot for
 /// single-block claims so faults, `publish`, and 1-block guards avoid heap
 /// allocations without ever re-assigning `self` (which would trigger `Drop`).
@@ -1666,21 +1760,11 @@ struct Claims {
 impl Claims {
     /// Claims a single block without heap allocation.
     fn wait_one(block: usize) -> Claims {
-        let mut tries = 0u32;
-        let mut spun = 0u64;
+        let mut wait = ClaimWait::new(block);
         while !BUSY.try_set(block) {
-            tries += 1;
-            spun += 1;
-            if tries < 64 {
-                std::hint::spin_loop();
-            } else {
-                // Another thread's `VirtualProtect` of the block.
-                std::thread::yield_now();
-            }
+            wait.pause();
         }
-        if spun != 0 {
-            port6_count(P6_CLAIM_SPINS, spun);
-        }
+        wait.done();
         Claims { first: Some(block), rest: Vec::new() }
     }
 
@@ -1691,22 +1775,12 @@ impl Claims {
             return Self::wait_one(block);
         }
         debug_assert!(blocks.windows(2).all(|w| w[0] < w[1]));
-        let mut spun = 0u64;
         for &block in blocks {
-            let mut tries = 0u32;
+            let mut wait = ClaimWait::new(block);
             while !BUSY.try_set(block) {
-                tries += 1;
-                spun += 1;
-                if tries < 64 {
-                    std::hint::spin_loop();
-                } else {
-                    // Another thread's `VirtualProtect` of the block.
-                    std::thread::yield_now();
-                }
+                wait.pause();
             }
-        }
-        if spun != 0 {
-            port6_count(P6_CLAIM_SPINS, spun);
+            wait.done();
         }
         Claims { first: None, rest: blocks.to_vec() }
     }
@@ -1715,6 +1789,7 @@ impl Claims {
     fn try_one(&mut self, block: usize) -> bool {
         let got = BUSY.try_set(block);
         if got {
+            claimed(block);
             if self.first.is_none() && self.rest.is_empty() {
                 self.first = Some(block);
             } else {
@@ -1784,6 +1859,17 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
     );
+    let long = [0, 1, 2, 3, 4].map(|i| LONG_CLAIMS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if long[0] != 0 {
+        tracing::warn!(
+            waits = long[0],
+            longest_ms = long[1],
+            owner_thread = long[2],
+            owner_priority = long[3] as i64 - 100,
+            waiter_priority = long[4] as i64 - 100,
+            "claims of guarded blocks waited for 100 ms and more"
+        );
+    }
 }
 
 /// The blocks known to be view memory (renderer port #6): guarded by us
@@ -6278,5 +6364,32 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    /// A claim held for long is waited for asleep, had when it is let go, and
+    /// told of.
+    #[test]
+    fn a_long_held_claim_is_waited_for_and_told() {
+        // (A block of the null page's 64 KiB neighbours: nobody's.)
+        let block = 3;
+        let held = Claims::wait_one(block);
+        let before = LONG_CLAIMS[0].load(std::sync::atomic::Ordering::Relaxed);
+        let waiter = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let one = Claims::wait_one(block);
+            assert!(one.holds(block));
+            began.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(held);
+        assert!(waiter.join().unwrap().as_millis() >= 100);
+        assert!(LONG_CLAIMS[0].load(std::sync::atomic::Ordering::Relaxed) > before);
+        let again = Claims::wait_for(&[block]);
+        assert!(again.holds(block));
     }
 }
