@@ -121,6 +121,7 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+pub use pipeline::{bvh_builder_enabled, skip_bvh_builder_rt_off};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

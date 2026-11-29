@@ -438,12 +438,32 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the software ray-tracing structure builder (`VICTORY_BVH_BUILDER=1`) is enabled.
+pub fn bvh_builder_enabled() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+fn should_skip_bvh_builder_rt_off(skip_when_off: bool, bvh_builder_env: bool) -> bool {
+    skip_when_off && !bvh_builder_env
+}
+
+/// Whether `XboxBvhBuilder.dll` command recording (`build_batched_2x`, `copy_as`,
+/// `rehydrate_batched_2x`) should be skipped because ray tracing is completely off
+/// (`VICTORY_BVH_BUILDER` is not `1`).
+/// Set `VICTORY_BVH_SKIP_OFF=0` to keep forwarding in RT-off mode.
+pub fn skip_bvh_builder_rt_off() -> bool {
+    static SKIP_WHEN_OFF: OnceLock<bool> = OnceLock::new();
+    let skip_when_off = *SKIP_WHEN_OFF
+        .get_or_init(|| std::env::var_os("VICTORY_BVH_SKIP_OFF").is_none_or(|v| v != "0"));
+    should_skip_bvh_builder_rt_off(skip_when_off, bvh_builder_enabled())
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !bvh_builder_enabled() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1196,5 +1216,13 @@ mod tests {
         assert!(host_pipeline(p).is_none());
         assert!(host_pipeline(std::ptr::null()).is_none());
         assert!(!is_skipped(p));
+    }
+
+    #[test]
+    fn skip_bvh_builder_rt_off_respects_builder_and_escape_hatch() {
+        assert!(should_skip_bvh_builder_rt_off(true, false));
+        assert!(!should_skip_bvh_builder_rt_off(false, false));
+        assert!(!should_skip_bvh_builder_rt_off(true, true));
+        assert!(!should_skip_bvh_builder_rt_off(false, true));
     }
 }
