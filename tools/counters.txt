@@ -1,0 +1,7 @@
+\Memory\Pages Input/sec
+\Memory\Available MBytes
+\Process(RAZDA4A_XEN)\% Processor Time
+\Process(RAZDA4A_XEN)\% Privileged Time
+\Process(RAZDA4A_XEN)\Page Faults/sec
+\Process(RAZDA4A_XEN)\IO Read Bytes/sec
+\Processor(_Total)\% Processor Time

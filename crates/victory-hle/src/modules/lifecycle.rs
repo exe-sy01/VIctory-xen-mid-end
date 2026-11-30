@@ -406,10 +406,21 @@ pub fn wait_for_previous() {
     }
 }
 
+#[allow(unexpected_cfgs)]
 fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // Instrumented builds only (docs/pgo.md): TerminateProcess skips the
+    // runtime's own write of the profile.
+    #[cfg(victory_pgo_record)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own writer, linked by -Cprofile-generate.
+        unsafe { __llvm_profile_write_file() };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
