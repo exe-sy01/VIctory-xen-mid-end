@@ -35,8 +35,8 @@ Everything here was tested, and every number measured, on this PC:
 | GPU driver | AMD Adrenalin 26.11.2 (as of 2026-11-30) |
 
 Settings: Series S profile, 1280x720 upscaled to 1920x1080 by FSR, balanced
-profile, frame generation on. Other PCs may behave differently. The exes are
-built for Zen 3 (`target-cpu=znver3`) and need AVX2.
+profile, frame generation on. Other PCs may behave differently. The build
+script targets Zen 3 by default (`-Cpu` changes it).
 
 ## What to expect
 
@@ -60,24 +60,21 @@ imported as single commits that name the original; its full history is in
 
 The launcher here also uses shorter pipeline waits.
 
-## Builds in the release
+## Versions
 
-Rebuilt from the tags with profile-guided optimisation. They are not the exact
-files the logs were recorded with: those were the same commits and profiles,
-built with local paths in them. Only `stable2` and `stable4` are meant for use.
+Source only: no exes are provided, so build it yourself.
 
-| File | Source | State |
+| Version | Where | State |
 |---|---|---|
-| `stable4` | `7e2229e` | Newest; about 5 minutes of play measured |
-| `stable2` | `804fa7a` | Most tested, about 2 hours |
-| `stable1-leakfix` | `f5d4c13` | Can freeze for seconds |
-| `wave11-base` | `8acf1e7` | XEN Wave 11 without changes; long hitches |
-| `stable3-rt-skip` | `43550ca` | Ran badly, but never in a fair test |
-| `wave13-base` | `b0f1019` | XEN Wave 13 without changes; slower here |
-| `wave14-claimfix` | `dedc971` | XEN Wave 14 source plus the claim fix; never run |
+| `stable4` | tag, `7e2229e` | Newest; about 5 minutes of play measured |
+| `stable2` | tag, `804fa7a` | Most tested, about 2 hours |
+| `stable1` | tag, `f5d4c13` | Can freeze for seconds |
+| `wave11-base` | tag, XEN `8acf1e7` | XEN Wave 11 without changes; long hitches |
+| `wave13-base` | tag, XEN `b0f1019` | XEN Wave 13 without changes; slower here |
+| `rt-skip` | branch, `43550ca` | Ran badly, but never in a fair test |
+| `wave14` | branch, `dedc971` | XEN Wave 14 source plus the claim fix; never run |
 
-Also there: the PGO profiles, and logs of the test runs cut down to
-performance lines. The exes are unsigned; you can build them yourself instead.
+`main` is `stable4` plus the launcher, tools and documents.
 
 ## Build and run
 
