@@ -48,13 +48,15 @@ failed attempts: [docs/findings.md](docs/findings.md).
 
 ## What differs from RAZDA4A XEN
 
-Base: XEN Wave 11 source, `8acf1e7`.
+Base: XEN Wave 11 source, upstream `8acf1e7` (tag `wave11-base`). Upstream source is
+imported as single commits that name the original; its full history is in
+[XEN](https://github.com/crossducking/RAZDA4A-XEN).
 
 | Commit | Change |
 |---|---|
-| `1ad99f0` | View table leak fix (XEN's own `5e19c4a`, cherry-picked) |
-| `3fcf8de` | Waiters for guarded blocks' claims sleep instead of spinning (tag `stable2`) |
-| `0ec783f` | List upload buffers are pooled again (as XEN `6dcc320` / victory-amd `ecd57c1`; tag `stable4`) |
+| `f5d4c13` | View table leak fix (XEN's own `5e19c4a`, cherry-picked) |
+| `804fa7a` | Waiters for guarded blocks' claims sleep instead of spinning (tag `stable2`) |
+| `7e2229e` | List upload buffers are pooled again (as XEN `6dcc320` / victory-amd `ecd57c1`; tag `stable4`) |
 
 The launcher here also uses shorter pipeline waits.
 
@@ -66,13 +68,13 @@ built with local paths in them. Only `stable2` and `stable4` are meant for use.
 
 | File | Source | State |
 |---|---|---|
-| `stable4` | `0ec783f` | Newest; about 5 minutes of play measured |
-| `stable2` | `3fcf8de` | Most tested, about 2 hours |
-| `stable1-leakfix` | `1ad99f0` | Can freeze for seconds |
+| `stable4` | `7e2229e` | Newest; about 5 minutes of play measured |
+| `stable2` | `804fa7a` | Most tested, about 2 hours |
+| `stable1-leakfix` | `f5d4c13` | Can freeze for seconds |
 | `wave11-base` | `8acf1e7` | XEN Wave 11 without changes; long hitches |
-| `stable3-rt-skip` | `db82b8f` | Ran badly, but never in a fair test |
+| `stable3-rt-skip` | `43550ca` | Ran badly, but never in a fair test |
 | `wave13-base` | `b0f1019` | XEN Wave 13 without changes; slower here |
-| `wave14-claimfix` | `bb26154` | XEN Wave 14 source plus the claim fix; never run |
+| `wave14-claimfix` | `dedc971` | XEN Wave 14 source plus the claim fix; never run |
 
 Also there: the PGO profiles, and logs of the test runs cut down to
 performance lines. The exes are unsigned; you can build them yourself instead.
