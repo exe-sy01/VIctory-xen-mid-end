@@ -1,47 +1,97 @@
-# victory-stable
+# VIctory-xen-mid-end
 
-A personal build of [RAZDA4A XEN](https://github.com/crossducking/RAZDA4A-XEN)
-(itself derived from [VIctory](https://github.com/Marvisak/VIctory)), kept for
-steady frame times rather than the highest frame rate. Modified from the
-original since 2026-11-29. Not affiliated with either project.
+A build of RAZDA4A XEN aimed at steady frame times on a mid-range PC, rather
+than the highest frame rate. Modified from RAZDA4A XEN since 2026-11-29. Not
+affiliated with or endorsed by any of the projects below, or by Microsoft, AMD
+or any game company.
 
 No game content is included, and none may be added
 ([docs/asset-policy.md](docs/asset-policy.md)). You supply your own files.
 
-## What differs from upstream
+## Credits
+
+* **[VIctory](https://github.com/Marvisak/VIctory)** by
+  [Marvisak](https://github.com/Marvisak): the original project everything
+  here is built on.
+* **[RAZDA4A XEN](https://github.com/crossducking/RAZDA4A-XEN)** by
+  [crossducking](https://github.com/crossducking): the fork this is based on.
+  Nearly all of the code here, the launcher and most of the settings are theirs.
+* [victory-amd](https://github.com/eikkapine/victory-amd) by eikkapine: where
+  the upload buffer bug was found; XEN fixed it as well.
+
+## Tested on one PC only
+
+Everything here was tested, and every number measured, on this PC:
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 9 5900X (12 cores) |
+| GPU | AMD Radeon RX 9070 XT 16 GB |
+| RAM | 64 GB DDR4-3200 (4 x 16 GB) |
+| Motherboard | MSI MAG B550 Tomahawk |
+| Storage | SanDisk Extreme 2 TB, external USB SSD (game, build and cache) |
+| Monitor | 2560x1440, 144 Hz |
+| OS | Windows 11 Pro, build 26200 |
+| GPU driver | AMD Adrenalin 26.11.2 (as of 2026-11-30) |
+
+Settings: Series S profile, 1280x720 upscaled to 1920x1080 by FSR, balanced
+profile, frame generation on. Other PCs may behave differently. The exes are
+built for Zen 3 (`target-cpu=znver3`) and need AVX2.
+
+## What to expect
+
+About 15 to 17 fps native (30 or so shown with frame generation), 12 to 13 in
+the heaviest scenes. No multi-second freezes in the last five long test runs
+and few hitches. The limit is one CPU thread. Close chat clients and other
+background programs: they cost more than most code changes gain. Details and
+failed attempts: [docs/findings.md](docs/findings.md).
+
+## What differs from RAZDA4A XEN
 
 Base: XEN Wave 11 source, `8acf1e7`.
 
 | Commit | Change |
 |---|---|
-| `1ad99f0` | View table leak fix (upstream `5e19c4a`, by RAZDA4A XEN) |
+| `1ad99f0` | View table leak fix (XEN's own `5e19c4a`, cherry-picked) |
 | `3fcf8de` | Waiters for guarded blocks' claims sleep instead of spinning (tag `stable2`) |
 | `0ec783f` | List upload buffers are pooled again (as XEN `6dcc320` / victory-amd `ecd57c1`; tag `stable4`) |
 
-Launcher: shorter pipeline waits. What was measured is in
-[docs/findings.md](docs/findings.md).
+The launcher here also uses shorter pipeline waits.
 
-Branches: `main` (this), `rt-skip` and `wave14` (both unproven).
+## Builds in the release
+
+Rebuilt from the tags with profile-guided optimisation. They are not the exact
+files the logs were recorded with: those were the same commits and profiles,
+built with local paths in them. Only `stable2` and `stable4` are meant for use.
+
+| File | Source | State |
+|---|---|---|
+| `stable4` | `0ec783f` | Newest; about 5 minutes of play measured |
+| `stable2` | `3fcf8de` | Most tested, about 2 hours |
+| `stable1-leakfix` | `1ad99f0` | Can freeze for seconds |
+| `wave11-base` | `8acf1e7` | XEN Wave 11 without changes; long hitches |
+| `stable3-rt-skip` | `db82b8f` | Ran badly, but never in a fair test |
+| `wave13-base` | `b0f1019` | XEN Wave 13 without changes; slower here |
+| `wave14-claimfix` | `bb26154` | XEN Wave 14 source plus the claim fix; never run |
+
+Also there: the PGO profiles, and logs of the test runs cut down to
+performance lines. The exes are unsigned; you can build them yourself instead.
 
 ## Build and run
 
 1. `tools\build.ps1` (or a profile-guided build, [docs/pgo.md](docs/pgo.md)).
 2. Put `target\plain\release\victory.exe` in a folder as `RAZDA4A_XEN.exe`,
-   next to the `fidelityfx` and `D3D12` folders of a XEN release and the files
-   in `launch\`.
+   next to the `fidelityfx` and `D3D12` folders of a
+   [XEN](https://github.com/crossducking/RAZDA4A-XEN) release and the files in
+   `launch\`.
 3. Copy `config.example.bat` to `config.bat` and edit it.
 4. Run `warm_shaders.bat`, then `stable.bat --no-gui`.
 
 `tools\compare_runs.py` compares the logs of runs; `tools\counters.txt` is a
 counter list for `typeperf -cf`.
 
-## Taking upstream changes
-
-`git fetch upstream`, then cherry-pick onto a branch and compare it with
-`main` on a quiet PC before merging. Pushing to `upstream` is disabled.
-
 ## License
 
-GPL-3.0-or-later ([LICENSE](LICENSE)), as upstream.
+GPL-3.0-or-later ([LICENSE](LICENSE)), as VIctory and RAZDA4A XEN.
 `crates/victory-formats/src/bcpack-tables.bin` comes from upstream and is not
 covered by it (see the asset policy).

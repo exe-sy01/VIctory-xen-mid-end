@@ -1,6 +1,6 @@
 # Findings
 
-Measured on a Ryzen 9 5900X, RX 9070 XT 16 GB, 64 GB DDR4-3200, Windows 11.
+Measured on one PC only (specs in the README).
 All fps are native. Single runs on similar, not identical, routes unless said
 otherwise.
 
